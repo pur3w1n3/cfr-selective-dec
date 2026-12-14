@@ -19,8 +19,12 @@ final class SelectiveDecompilerSummary {
     final AtomicInteger totalQueueTasks = new AtomicInteger();
     final AtomicInteger cacheHits = new AtomicInteger();
     final AtomicInteger duplicateUnits = new AtomicInteger();
+    final AtomicInteger incompleteMethodUnits = new AtomicInteger();
+    final AtomicInteger wholeClassFallbackUnits = new AtomicInteger();
+    final AtomicInteger unresolvedTypeUnits = new AtomicInteger();
     final List<String> failedClasses = new ArrayList<String>();
     final List<String> duplicateClasses = new ArrayList<String>();
+    final List<String> incompleteClasses = new ArrayList<String>();
 
     void write(Path summaryFile) throws IOException {
         List<String> lines = new ArrayList<String>();
@@ -33,9 +37,15 @@ final class SelectiveDecompilerSummary {
         lines.add("completed=" + completedUnits.get());
         lines.add("total=" + matchedClasses.get());
         lines.add("duplicates_skipped=" + duplicateUnits.get());
+        lines.add("incomplete_methods=" + incompleteMethodUnits.get());
+        lines.add("whole_class_fallbacks=" + wholeClassFallbackUnits.get());
+        lines.add("unresolved_type_files=" + unresolvedTypeUnits.get());
         lines.add("");
         lines.add("failed_classes:");
         appendSorted(lines, failedClasses);
+        lines.add("");
+        lines.add("incomplete_classes:");
+        appendSorted(lines, incompleteClasses);
         lines.add("");
         lines.add("duplicate_classes:");
         appendSorted(lines, duplicateClasses);

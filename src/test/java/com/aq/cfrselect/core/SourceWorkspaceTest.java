@@ -12,9 +12,9 @@ import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
 
 public class SourceWorkspaceTest {
     @Rule
@@ -34,14 +34,14 @@ public class SourceWorkspaceTest {
         DecompileTask missing = new DecompileTask("missing", output, "com/acme/Missing.class", "missing",
                 new ZipInputSource(archive.toPath(), "com/acme/Missing.class"));
         List<DecompileUnit> units = DecompileUnit.group(Arrays.asList(good, missing));
-        Path workspaceRoot = temp.newFolder("workspace").toPath();
-        SourceWorkspace workspace = new SourceWorkspace(workspaceRoot, units);
+        SourceWorkspace workspace = new SourceWorkspace(units,
+                java.util.Collections.<Path, List<Path>>emptyMap());
 
         workspace.prepare();
 
         assertNull(workspace.preparationFailure(units.get(0)));
         assertNotNull(workspace.preparationFailure(units.get(1)));
-        assertTrue(java.nio.file.Files.isRegularFile(
-                workspaceRoot.resolve("com/acme/Good.class")));
+        assertEquals("com/acme/Good.class", workspace.inputFor(units.get(0)));
+        workspace.close();
     }
 }

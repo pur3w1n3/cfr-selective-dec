@@ -78,17 +78,22 @@ public final class PackageMatcher {
     }
 
     private ClassFileMatch matchAllClassFile(Path classFile, String normalized) throws IOException {
-        String entryName = ArchiveNames.requireSafeJarEntryName(ClassFileNames.readClassEntryName(classFile),
-                classFile.toString());
-        if (normalized.equals(entryName)) {
-            return new ClassFileMatch(classFile, "", entryName);
+        String declaredEntryName = ArchiveNames.requireSafeJarEntryName(
+                ClassFileNames.readClassEntryName(classFile), classFile.toString());
+        if (normalized.equals(declaredEntryName)) {
+            return new ClassFileMatch(classFile, "", normalized);
         }
 
-        int suffixIndex = normalized.length() - entryName.length();
-        if (suffixIndex > 0 && normalized.endsWith(entryName) && normalized.charAt(suffixIndex - 1) == '/') {
-            return new ClassFileMatch(classFile, normalized.substring(0, suffixIndex - 1), entryName);
+        // A class root may be nested (for example META-INF/versions/11). Detect it from
+        // the declared name, but keep the real relative path as the task entry so the
+        // class source can read the file when the entry name and declared name differ.
+        int suffixIndex = normalized.length() - declaredEntryName.length();
+        if (suffixIndex > 0 && normalized.endsWith(declaredEntryName)
+                && normalized.charAt(suffixIndex - 1) == '/') {
+            return new ClassFileMatch(classFile, normalized.substring(0, suffixIndex - 1),
+                    normalized.substring(suffixIndex));
         }
-        return new ClassFileMatch(classFile, "", entryName);
+        return new ClassFileMatch(classFile, "", normalized);
     }
 
     private ClassFileMatch matchKnownClassesPrefix(Path classFile, String normalized, String knownPrefix) {

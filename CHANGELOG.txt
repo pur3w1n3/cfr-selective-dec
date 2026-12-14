@@ -2,6 +2,23 @@
 
 All notable changes are listed with the newest version first.
 
+## 1.0.7
+
+- 关闭 CFR 批处理的 `skipbatchinnerclasses`，修复被混淆器展平为普通类名的内部类在批次中被静默跳过、只能在单单元重试阶段补回的问题。
+- 为每个 class 读取声明的类名和外部类信息；输出按声明类名匹配，支持重命名 entry 和多版本 JAR 的 `META-INF/versions/<n>/` 变体。
+- 使用 CFR `OutputSink` 在内存中收集反编译结果，按任务入口路径原子写入，去掉逐批输出目录和二次复制。
+- 只有以 `}` 或 `;` 结尾的源码才会提交并写入缓存，避免缓存被截断的半成品。
+- 直接从原始 JAR/WAR 或 class 目录读取字节码，移除整份源码树物化；同一 classpath 使用共享 LRU 字节缓存。
+- 同一归档中未命中的 class、WAR/Spring Boot 嵌套依赖 JAR 会加入 classpath，改善选择性反编译的类型解析完整度。
+- 增加 `RelocatingClassFileSource`，在 CFR 按声明类名重新加载时重定向回真实 entry，修复多版本 JAR 输出成基础版本内容的问题。
+- 批大小默认提升到 `256` 个源码单元，默认线程数提升到 `min(8, CPUs)`，并增加每轮耗时日志。
+- `summary.txt` 增加 `incomplete_methods`、`whole_class_fallbacks`、`unresolved_type_files` 和 `incomplete_classes`，暴露 CFR 失败方法等不完整输出。
+- 缓存中记录输出健康标记，缓存命中时无需重新扫描所有源码文件。
+- 内置一个 CFR 0.152 的本地补丁（`JavaRefTypeInstance`），修复类型注解嵌套路径触发的 `NullPointerException`；此前这类 class 会整体反编译失败（例如 Guava `AbstractMapBasedMultimap`）。
+- `maven-shade-plugin` 在打包时排除 CFR 原版的同名 class，确保补丁版本进入 standalone jar。
+
+  实测 20,152 个混淆 class 的 JAR：旧逻辑约 161 秒且产生 5,267 次 CFR 调用；新逻辑约 40 秒、79 次 CFR 调用，无静默遗漏。
+
 ## 1.0.6
 
 - 按来源归档或 class 根目录隔离队列分组和临时 classpath，避免不同输入中的同名类共享字节码或生成结果。

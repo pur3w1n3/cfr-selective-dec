@@ -31,12 +31,14 @@ final class DecompileUnit {
 
     static List<DecompileUnit> group(List<DecompileTask> tasks) {
         Map<String, DecompileTask> tasksByEntry = new LinkedHashMap<String, DecompileTask>();
+        Map<String, DecompileTask> tasksByDeclaredEntry = new LinkedHashMap<String, DecompileTask>();
         for (DecompileTask task : tasks) {
             tasksByEntry.put(task.entryName, task);
+            tasksByDeclaredEntry.put(task.declaredEntryName, task);
         }
         Map<String, List<DecompileTask>> families = new LinkedHashMap<String, List<DecompileTask>>();
         for (DecompileTask task : tasks) {
-            DecompileTask root = findRoot(task, tasksByEntry);
+            DecompileTask root = findRoot(task, tasksByEntry, tasksByDeclaredEntry);
             String sourceEntry = DecompileUtils.toJavaEntry(root.entryName);
             List<DecompileTask> members = families.get(sourceEntry);
             if (members == null) {
@@ -64,11 +66,13 @@ final class DecompileUnit {
     }
 
     private static DecompileTask findRoot(DecompileTask task,
-                                          Map<String, DecompileTask> tasksByEntry) {
+                                          Map<String, DecompileTask> tasksByEntry,
+                                          Map<String, DecompileTask> tasksByDeclaredEntry) {
         DecompileTask current = task;
         Set<String> seen = new HashSet<String>();
         while (current.outerEntryName != null && seen.add(current.entryName)) {
-            DecompileTask outer = tasksByEntry.get(current.outerEntryName);
+            DecompileTask outer = tasksByDeclaredEntry.get(current.outerEntryName);
+            if (outer == null) outer = tasksByEntry.get(current.outerEntryName);
             if (outer == null) break;
             current = outer;
         }
@@ -88,6 +92,10 @@ final class DecompileUnit {
         return members.size();
     }
 
+    String declaredKey() {
+        return primary.declaredEntryName;
+    }
+
     String fingerprint(CliOptions options) throws IOException {
         MessageDigest digest;
         try {
@@ -95,10 +103,11 @@ final class DecompileUnit {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is unavailable", e);
         }
-        update(digest, "cache-schema=2\n");
+        update(digest, "cache-schema=4\n");
         update(digest, "cfr=0.152\n");
         update(digest, "hideutf=false\n");
         update(digest, "encoding=" + options.outputEncoding + "\n");
+        update(digest, "nested=" + options.processNestedArchives + "\n");
         update(digest, "source=" + sourceEntry + "\n");
 
         List<DecompileTask> sortedMembers = new ArrayList<DecompileTask>(members);
@@ -110,6 +119,7 @@ final class DecompileUnit {
         });
         for (DecompileTask member : sortedMembers) {
             update(digest, member.entryName + "\n");
+            update(digest, member.declaredEntryName + "\n");
             update(digest, String.valueOf(member.outerEntryName) + "\n");
             update(digest, member.inputSource.fingerprint() + "\n");
         }

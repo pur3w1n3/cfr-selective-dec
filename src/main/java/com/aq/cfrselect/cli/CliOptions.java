@@ -176,7 +176,7 @@ public final class CliOptions {
     }
 
     private static int defaultThreads() {
-        return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        return Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
     }
 
     private static int parseThreads(String value) {

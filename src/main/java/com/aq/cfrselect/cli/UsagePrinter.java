@@ -21,8 +21,8 @@ public final class UsagePrinter {
         System.out.println("      --output-encoding <charset>");
         System.out.println("                    Charset used to save .java files, default UTF-8");
         System.out.println("                    .java 文件保存编码，默认 UTF-8");
-        System.out.println("      --threads <n> Worker threads, default min(4, CPUs)");
-        System.out.println("                    工作线程数，默认不超过 4，避免吃满 CPU");
+        System.out.println("      --threads <n> Worker threads, default min(8, CPUs)");
+        System.out.println("                    工作线程数，默认不超过 8");
         System.out.println("      --no-nested  Skip nested JAR/WAR archives");
         System.out.println("                    跳过嵌套 JAR/WAR，只处理当前归档中的 class");
         System.out.println("      --keep-temp   Keep temporary filtered jars for inspection");

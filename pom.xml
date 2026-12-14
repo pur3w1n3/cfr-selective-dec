@@ -5,7 +5,7 @@
 
     <groupId>com.aq</groupId>
     <artifactId>cfr-selective-dec</artifactId>
-    <version>1.0.6</version>
+    <version>1.0.7</version>
     <packaging>jar</packaging>
 
     <name>cfr-selective-dec</name>
@@ -70,6 +70,15 @@
                             <createDependencyReducedPom>false</createDependencyReducedPom>
                             <shadedArtifactAttached>false</shadedArtifactAttached>
                             <finalName>${project.artifactId}</finalName>
+                            <filters>
+                                <filter>
+                                    <artifact>org.benf:cfr</artifact>
+                                    <excludes>
+                                        <!-- Replaced by the locally patched copy under src/main/java. -->
+                                        <exclude>org/benf/cfr/reader/bytecode/analysis/types/JavaRefTypeInstance*.class</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>com.aq.cfrselect.Main</mainClass>

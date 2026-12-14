@@ -33,6 +33,7 @@ final class SelectiveDecompilerTaskCollector {
     private final PackageMatcher matcher;
     private final Path tempRoot;
     private final SelectiveDecompilerSummary summary;
+    private final Map<Path, List<Path>> nestedArchives = new LinkedHashMap<Path, List<Path>>();
     private long scannedArchiveEntries;
     private int nestedArchiveCount;
     private long nestedExtractedBytes;
@@ -64,6 +65,10 @@ final class SelectiveDecompilerTaskCollector {
         });
         summary.matchedClasses.set(uniqueTasks.size());
         return uniqueTasks;
+    }
+
+    Map<Path, List<Path>> nestedArchives() {
+        return nestedArchives;
     }
 
     private List<DecompileTask> deduplicateByOutputTarget(List<DecompileTask> tasks) {
@@ -161,7 +166,8 @@ final class SelectiveDecompilerTaskCollector {
 
     private DecompileTask copyWithOutputDir(DecompileTask task, Path outputDir) {
         return new DecompileTask(task.displayName, outputDir, task.entryName,
-                task.sourceLocation, task.inputSource, task.outerEntryName);
+                task.declaredEntryName, task.sourceLocation, task.inputSource,
+                task.outerEntryName);
     }
 
     private String fileSystemKey(Path path) {
@@ -213,10 +219,12 @@ final class SelectiveDecompilerTaskCollector {
                     ? "classes!" + classFile.entryName
                     : classFile.rootName + "!" + classFile.entryName;
             Path taskOutputDir = classFile.rootName.isEmpty() ? outputDir : outputDir.resolve(classFile.rootName);
+            ClassFileMetadata metadata = readMetadata(classFile.path);
             tasks.add(new DecompileTask(displayName, taskOutputDir, classFile.entryName,
+                    metadata != null ? metadata.entryName : classFile.entryName,
                     classFile.path.toAbsolutePath().normalize().toString(),
                     new DirectoryInputSource(classFile.path, classFile.entryName, directoryFingerprint),
-                    readOuterEntry(classFile.path, classFile.entryName)));
+                    outerEntryNameFor(classFile.entryName, metadata)));
         }
 
         for (Path archive : archives) {
@@ -259,6 +267,7 @@ final class SelectiveDecompilerTaskCollector {
                 if (ArchiveNames.isNestedArchive(entryName)) {
                     if (!options.processNestedArchives) continue;
                     Path nested = extractNested(zip, entry, depth + 1, sourceArchiveLabel);
+                    registerNestedArchive(jarFile, nested);
                     processArchive(nested, outputDir.resolve("nested"), ArchiveNames.safeArchiveOutputName(entryName),
                             sourceArchiveLabel + "!" + entryName, tasks, depth + 1,
                             nestedFingerprint(archiveFingerprint, entry));
@@ -269,11 +278,13 @@ final class SelectiveDecompilerTaskCollector {
                 if (!matcher.matchesClassEntry(mapped)) {
                     continue;
                 }
+                ClassFileMetadata metadata = readMetadata(zip, entry, displayName + "!" + entryName);
                 tasks.add(new DecompileTask(displayName + "!" + mapped, outputDir, mapped,
+                        metadata != null ? metadata.entryName : mapped,
                         sourceArchiveLabel + "!" + DecompileUtils.toClassName(mapped),
                         new ZipInputSource(jarFile, entryName, entry.getCrc(), entry.getSize(),
                                 archiveFingerprint),
-                        readOuterEntry(zip, entry, mapped, displayName)));
+                        outerEntryNameFor(mapped, metadata)));
             }
         }
     }
@@ -294,6 +305,7 @@ final class SelectiveDecompilerTaskCollector {
                 if (name.startsWith(ArchiveNames.WEB_LIB) && name.toLowerCase().endsWith(".jar")) {
                     if (!options.processNestedArchives) continue;
                     Path libJar = extractNested(zip, entry, depth + 1, sourceArchiveLabel);
+                    registerNestedArchive(warFile, libJar);
                     String libName = ArchiveNames.safeFileName(name.substring(ArchiveNames.WEB_LIB.length()));
                     Path libOutput = outputDir.resolve("WEB-INF").resolve("lib")
                             .resolve(ArchiveNames.stripExtension(libName));
@@ -305,6 +317,7 @@ final class SelectiveDecompilerTaskCollector {
                 if (ArchiveNames.isNestedArchive(name)) {
                     if (!options.processNestedArchives) continue;
                     Path nested = extractNested(zip, entry, depth + 1, sourceArchiveLabel);
+                    registerNestedArchive(warFile, nested);
                     processArchive(nested, outputDir.resolve("nested"), ArchiveNames.safeArchiveOutputName(name),
                             sourceArchiveLabel + "!" + name, tasks, depth + 1,
                             nestedFingerprint(archiveFingerprint, entry));
@@ -321,12 +334,14 @@ final class SelectiveDecompilerTaskCollector {
                     continue;
                 }
 
+                ClassFileMetadata metadata = readMetadata(zip, entry, warFile + "!" + name);
                 tasks.add(new DecompileTask("WEB-INF/classes!" + mapped,
                         outputDir.resolve("WEB-INF").resolve("classes"), mapped,
+                        metadata != null ? metadata.entryName : mapped,
                         sourceArchiveLabel + "!" + DecompileUtils.toClassName(mapped),
                         new ZipInputSource(warFile, name, entry.getCrc(), entry.getSize(),
                                 archiveFingerprint),
-                        readOuterEntry(zip, entry, mapped, warFile.toString())));
+                        outerEntryNameFor(mapped, metadata)));
             }
         }
     }
@@ -361,6 +376,17 @@ final class SelectiveDecompilerTaskCollector {
             throw e;
         }
         return target;
+    }
+
+    private void registerNestedArchive(Path parent, Path nested) {
+        Path key = parent.toAbsolutePath().normalize();
+        List<Path> nestedList = nestedArchives.get(key);
+        if (nestedList == null) {
+            nestedList = new ArrayList<Path>();
+            nestedArchives.put(key, nestedList);
+        }
+        Path value = nested.toAbsolutePath().normalize();
+        if (!nestedList.contains(value)) nestedList.add(value);
     }
 
     private void recordArchiveEntry(String source) throws IOException {
@@ -409,34 +435,52 @@ final class SelectiveDecompilerTaskCollector {
         digest.update((byte) '\n');
     }
 
-    private String readOuterEntry(Path classFile, String entryName) {
-        if (entryName.indexOf('$') < 0) return null;
-        try (InputStream in = Files.newInputStream(classFile)) {
-            return ClassFileMetadata.read(in, classFile.toString()).outerEntryName;
-        } catch (IOException e) {
+    private ClassFileMetadata readMetadata(Path classFile) {
+        try {
+            if (Files.size(classFile) > ArchiveLimits.MAX_CLASS_BYTES) {
+                debugMetadataFailure(classFile.toString(),
+                        new IOException("Class exceeds " + ArchiveLimits.MAX_CLASS_BYTES + " bytes"));
+                return null;
+            }
+            InputStream in = Files.newInputStream(classFile);
+            try {
+                return ClassFileMetadata.read(in, classFile.toString());
+            } finally {
+                in.close();
+            }
+        } catch (IOException | RuntimeException e) {
             debugMetadataFailure(classFile.toString(), e);
             return null;
         }
     }
 
-    private String readOuterEntry(ZipFile zip, ZipEntry entry, String mapped, String source) {
-        if (mapped.indexOf('$') < 0) return null;
+    private ClassFileMetadata readMetadata(ZipFile zip, ZipEntry entry, String source) {
         if (entry.getSize() > ArchiveLimits.MAX_CLASS_BYTES) {
-            debugMetadataFailure(source + "!" + entry.getName(),
+            debugMetadataFailure(source,
                     new IOException("Class exceeds " + ArchiveLimits.MAX_CLASS_BYTES + " bytes"));
             return null;
         }
         try (InputStream in = zip.getInputStream(entry)) {
-            return ClassFileMetadata.read(in, source + "!" + entry.getName()).outerEntryName;
-        } catch (IOException e) {
-            debugMetadataFailure(source + "!" + entry.getName(), e);
+            return ClassFileMetadata.read(in, source);
+        } catch (IOException | RuntimeException e) {
+            debugMetadataFailure(source, e);
             return null;
         }
     }
 
-    private void debugMetadataFailure(String source, IOException e) {
+    /**
+     * Inner-class aggregation is only safe when the class name follows the standard
+     * {@code Outer$Inner} convention. Obfuscators often flatten inner classes to names
+     * without '$'; CFR cannot emit those inside the outer source, so they stay separate.
+     */
+    private String outerEntryNameFor(String entryName, ClassFileMetadata metadata) {
+        if (metadata == null || entryName.indexOf('$') < 0) return null;
+        return metadata.outerEntryName;
+    }
+
+    private void debugMetadataFailure(String source, Exception e) {
         if (options.debug) {
-            System.err.println("[debug] failed to read inner-class metadata: " + source
+            System.err.println("[debug] failed to read class metadata: " + source
                     + ": " + e.getMessage());
         }
     }

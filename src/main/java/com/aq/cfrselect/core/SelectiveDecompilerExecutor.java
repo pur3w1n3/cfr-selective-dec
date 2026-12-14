@@ -1,10 +1,11 @@
 package com.aq.cfrselect.core;
 
 import com.aq.cfrselect.cli.CliOptions;
-import com.aq.cfrselect.io.IoUtils;
 import org.benf.cfr.reader.api.CfrDriver;
+import org.benf.cfr.reader.api.ClassFileSource;
 
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,8 +13,10 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -25,12 +28,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class SelectiveDecompilerExecutor {
-    static final int GROUP_SIZE = 128;
+    static final int GROUP_SIZE = 256;
 
     private final CliOptions options;
-    private final Path tempRoot;
+    private final Charset outputCharset;
     private final SelectiveDecompilerSummary summary;
     private final OutputCache outputCache;
+    private final Map<Path, List<Path>> nestedArchives;
     private final Object logLock = new Object();
     private final ConcurrentMap<Path, Object> outputLocks = new ConcurrentHashMap<Path, Object>();
     private final AtomicLong taskSequence = new AtomicLong();
@@ -115,35 +119,45 @@ final class SelectiveDecompilerExecutor {
         }
     }
 
-    SelectiveDecompilerExecutor(CliOptions options, Path tempRoot,
-                                  SelectiveDecompilerSummary summary, OutputCache outputCache) {
+    SelectiveDecompilerExecutor(CliOptions options,
+                                  SelectiveDecompilerSummary summary, OutputCache outputCache,
+                                  Map<Path, List<Path>> nestedArchives) {
         this.options = options;
-        this.tempRoot = tempRoot;
         this.summary = summary;
         this.outputCache = outputCache;
+        this.nestedArchives = nestedArchives;
+        this.outputCharset = Charset.forName(options.outputEncoding);
     }
 
     void runQueues(List<DecompileTask> tasks) throws IOException, InterruptedException {
         Map<String, List<DecompileTask>> tasksBySource = groupTasksBySource(tasks);
         List<List<WorkGroup>> groupsBySource = new ArrayList<List<WorkGroup>>();
-        int sourceSequence = 0;
+        List<SourceWorkspace> workspaces = new ArrayList<SourceWorkspace>();
         int totalSourceUnits = 0;
         int cachedClasses = 0;
 
-        for (List<DecompileTask> sourceTasks : tasksBySource.values()) {
-            List<DecompileUnit> units = DecompileUnit.group(sourceTasks);
-            totalSourceUnits += units.size();
-            List<DecompileUnit> pending = new ArrayList<DecompileUnit>();
-            for (DecompileUnit unit : units) {
-                if (markCached(unit)) cachedClasses += unit.classCount();
-                else pending.add(unit);
-            }
-            if (pending.isEmpty()) continue;
+        try {
+            ClassByteCache sharedByteCache = SourceClassFileSource.newCache();
+            for (List<DecompileTask> sourceTasks : tasksBySource.values()) {
+                List<DecompileUnit> units = DecompileUnit.group(sourceTasks);
+                totalSourceUnits += units.size();
+                List<DecompileUnit> pending = new ArrayList<DecompileUnit>();
+                for (DecompileUnit unit : units) {
+                    if (markCached(unit)) cachedClasses += unit.classCount();
+                    else pending.add(unit);
+                }
+                if (pending.isEmpty()) continue;
 
-            Path sourceRoot = tempRoot.resolve("class-cache").resolve("source-" + (++sourceSequence));
-            // Pending units may depend on cached units from the same source, so prepare the full source classpath.
-            SourceWorkspace workspace = new SourceWorkspace(sourceRoot, units);
-            groupsBySource.add(partition(pending, GROUP_SIZE, workspace));
+                // Pending units may depend on cached units from the same source, so the source
+                // class path must expose the complete archive or class root, not only the batch.
+                SourceWorkspace workspace = new SourceWorkspace(units, nestedArchives,
+                        sharedByteCache);
+                workspaces.add(workspace);
+                groupsBySource.add(partition(pending, GROUP_SIZE, workspace));
+            }
+        } catch (RuntimeException e) {
+            for (SourceWorkspace created : workspaces) created.close();
+            throw e;
         }
 
         summary.sourceUnits.set(totalSourceUnits);
@@ -161,6 +175,7 @@ final class SelectiveDecompilerExecutor {
             while (!currentGroups.isEmpty()) {
                 round++;
                 summary.totalQueueTasks.addAndGet(currentGroups.size());
+                long roundStartedAt = System.nanoTime();
                 logInfo("[queue-round] round=" + round + " groups=" + currentGroups.size()
                         + " pendingClasses=" + countClasses(currentGroups)
                         + " maxGroupSize=" + maxGroupSize(currentGroups)
@@ -174,9 +189,11 @@ final class SelectiveDecompilerExecutor {
 
                 List<WorkGroup> nextGroups = new ArrayList<WorkGroup>();
                 List<DecompileUnit> singleFailures = new ArrayList<DecompileUnit>();
+                int roundProduced = 0;
                 for (SubmittedGroup item : submitted) {
                     BatchResult result = await(item.future);
                     completedTotal += result.producedClasses;
+                    roundProduced += result.producedClasses;
                     if (!result.permanentFailures.isEmpty()) {
                         completedTotal += markPermanentFailures(result.permanentFailures);
                     }
@@ -195,11 +212,17 @@ final class SelectiveDecompilerExecutor {
                     completedTotal += markPermanentFailures(permanentFailures);
                 }
                 completedTotal += removeReusableOutputs(nextGroups);
+                logInfo("[queue-round-done] round=" + round
+                        + " producedClasses=" + roundProduced
+                        + " remainingGroups=" + nextGroups.size()
+                        + " progress=" + completedTotal + "/" + totalClasses
+                        + " elapsed=" + formatElapsed(roundStartedAt));
                 currentGroups = nextGroups;
             }
         } finally {
             executor.shutdown();
             if (!executor.awaitTermination(1, TimeUnit.MINUTES)) executor.shutdownNow();
+            for (SourceWorkspace workspace : workspaces) workspace.close();
         }
     }
 
@@ -249,8 +272,6 @@ final class SelectiveDecompilerExecutor {
         String taskName = "group#" + taskId + " units=" + group.size()
                 + " classes=" + classCount(group) + " first=" + group.get(0).primary.entryName;
         TaskLogScope scope = new TaskLogScope(taskName);
-        Path batchRoot = tempRoot.resolve("group").resolve("batch-" + taskId + "-" + System.nanoTime());
-        Path outputRoot = batchRoot.resolve("output");
         int producedClasses = 0;
         List<DecompileUnit> permanentFailures = new ArrayList<DecompileUnit>();
         List<DecompileUnit> availableUnits = new ArrayList<DecompileUnit>();
@@ -271,61 +292,69 @@ final class SelectiveDecompilerExecutor {
                 return new BatchResult(0, new ArrayList<DecompileUnit>(), permanentFailures);
             }
 
-            Files.createDirectories(outputRoot);
-            boolean batchSuccess = runBatchInputs(availableUnits, workGroup.workspace, outputRoot);
-            List<DecompileUnit> remaining = commitAvailableOutputs(availableUnits, outputRoot);
+            BatchOutputSinkFactory output = runBatchInputs(availableUnits, workGroup.workspace);
+            List<DecompileUnit> remaining = commitCollectedOutputs(availableUnits, output);
             producedClasses = classCount(availableUnits) - classCount(remaining);
             summary.decompiledUnits.addAndGet(producedClasses);
 
             if (remaining.isEmpty()) scope.succeed();
-            else if (producedClasses > 0 || batchSuccess) {
-                scope.retry(" partial remainingUnits=" + remaining.size());
-            } else scope.retry(" no-output");
+            else scope.retry(" remainingUnits=" + remaining.size());
             return new BatchResult(producedClasses, remaining, permanentFailures);
-        } catch (IOException e) {
-            debug("group I/O failed: first=" + group.get(0).primary.entryName
-                    + " units=" + group.size(), e);
-            scope.retry(" io-failure");
-            return new BatchResult(0, availableUnits.isEmpty()
-                    ? new ArrayList<DecompileUnit>(group) : availableUnits, permanentFailures);
         } finally {
-            deleteBatchRoot(batchRoot);
             summary.completedUnits.addAndGet(producedClasses);
             scope.close();
         }
     }
 
-    private boolean runBatchInputs(List<DecompileUnit> group, SourceWorkspace workspace,
-                                   Path outputRoot) {
+    private BatchOutputSinkFactory runBatchInputs(List<DecompileUnit> group,
+                                                  SourceWorkspace workspace) {
         Map<String, String> optionsMap = new HashMap<String, String>();
         optionsMap.put("hideutf", "false");
         optionsMap.put("outputencoding", options.outputEncoding);
         optionsMap.put("silent", "true");
-        optionsMap.put("outputdir", outputRoot.toString());
-        optionsMap.put("extraclasspath", workspace.classPathRoot().toString());
+        // CFR skips classes that it considers inner classes when a batch has more than one
+        // input. Obfuscated archives frequently contain flattened inner classes whose names
+        // do not contain '$'; skipping them silently loses those classes and forces a costly
+        // single-unit retry. Always analyse every explicit input.
+        optionsMap.put("skipbatchinnerclasses", "false");
 
         List<String> inputs = new ArrayList<String>(group.size());
-        for (DecompileUnit unit : group) inputs.add(workspace.inputFor(unit).toString());
+        for (DecompileUnit unit : group) inputs.add(workspace.inputFor(unit));
 
+        BatchOutputSinkFactory output = new BatchOutputSinkFactory();
         try {
-            new CfrDriver.Builder().withOptions(optionsMap).build().analyse(inputs);
-            return true;
+            ClassFileSource classFileSource =
+                    new RelocatingClassFileSource(workspace.classFileSource());
+            new CfrDriver.Builder().withClassFileSource(classFileSource)
+                    .withOutputSink(output).withOptions(optionsMap).build().analyse(inputs);
         } catch (StackOverflowError e) {
+            output.markBatchFailure();
             debug("group decompiler stack overflow: first=" + group.get(0).primary.entryName
                     + " units=" + group.size(), e);
-            return false;
         } catch (RuntimeException e) {
+            output.markBatchFailure();
             debug("group decompiler failed: first=" + group.get(0).primary.entryName
                     + " units=" + group.size(), e);
-            return false;
         }
+        return output;
     }
 
-    private List<DecompileUnit> commitAvailableOutputs(List<DecompileUnit> group, Path outputRoot) {
+    private List<DecompileUnit> commitCollectedOutputs(List<DecompileUnit> group,
+                                                        BatchOutputSinkFactory output) {
         List<DecompileUnit> remaining = new ArrayList<DecompileUnit>();
+        if (output.batchFailed()) {
+            remaining.addAll(group);
+            return remaining;
+        }
         for (DecompileUnit unit : group) {
-            Path generated = outputRoot.resolve(unit.sourceEntry);
-            if (!isReusableFile(generated)) {
+            Exception failure = output.failureFor(unit.primary.entryName);
+            if (failure != null) {
+                debug("decompiler failure for " + unit.sourceEntry, failure);
+            }
+            String source = output.sourceFor(unit.primary.declaredEntryName);
+            if (source == null
+                    || failure != null
+                    || !JavaOutputs.isCompleteText(source)) {
                 remaining.add(unit);
                 continue;
             }
@@ -335,8 +364,8 @@ final class SelectiveDecompilerExecutor {
             synchronized (outputLock(target)) {
                 available = false;
                 try {
-                    copyAtomically(generated, target);
-                    outputCache.record(unit);
+                    writeAtomically(source, target);
+                    outputCache.record(unit, source);
                     available = true;
                 } catch (IOException e) {
                     debug("failed to commit output, will retry if still pending: " + target, e);
@@ -347,12 +376,12 @@ final class SelectiveDecompilerExecutor {
         return remaining;
     }
 
-    private void copyAtomically(Path source, Path target) throws IOException {
+    private void writeAtomically(String source, Path target) throws IOException {
         Files.createDirectories(target.getParent());
         Path temporary = target.resolveSibling("." + target.getFileName()
                 + ".tmp-" + nextTaskId() + "-" + System.nanoTime());
         try {
-            Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING);
+            Files.write(temporary, source.getBytes(outputCharset));
             try {
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
@@ -365,14 +394,6 @@ final class SelectiveDecompilerExecutor {
             } catch (IOException e) {
                 debug("failed to delete temporary output: " + temporary, e);
             }
-        }
-    }
-
-    private void deleteBatchRoot(Path batchRoot) {
-        try {
-            IoUtils.deleteRecursively(batchRoot);
-        } catch (IOException e) {
-            debug("failed to delete batch directory: " + batchRoot, e);
         }
     }
 
@@ -458,22 +479,24 @@ final class SelectiveDecompilerExecutor {
         return previous == null ? created : previous;
     }
 
-    private boolean isReusableFile(Path outputFile) {
-        try {
-            return Files.isRegularFile(outputFile) && Files.size(outputFile) > 0;
-        } catch (IOException e) {
-            debug("failed to inspect output: " + outputFile, e);
-            return false;
-        }
-    }
-
     private List<WorkGroup> partition(List<DecompileUnit> units, int batchSize,
                                       SourceWorkspace workspace) {
         List<WorkGroup> groups = new ArrayList<WorkGroup>();
         int balancedSize = balancedBatchSize(units.size(), batchSize);
-        for (int i = 0; i < units.size(); i += balancedSize) {
-            int end = Math.min(i + balancedSize, units.size());
-            groups.add(new WorkGroup(new ArrayList<DecompileUnit>(units.subList(i, end)), workspace));
+        List<DecompileUnit> current = new ArrayList<DecompileUnit>();
+        Set<String> declaredKeys = new LinkedHashSet<String>();
+        for (DecompileUnit unit : units) {
+            if (!current.isEmpty()
+                    && (current.size() >= balancedSize || declaredKeys.contains(unit.declaredKey()))) {
+                groups.add(new WorkGroup(new ArrayList<DecompileUnit>(current), workspace));
+                current.clear();
+                declaredKeys.clear();
+            }
+            current.add(unit);
+            declaredKeys.add(unit.declaredKey());
+        }
+        if (!current.isEmpty()) {
+            groups.add(new WorkGroup(new ArrayList<DecompileUnit>(current), workspace));
         }
         return groups;
     }

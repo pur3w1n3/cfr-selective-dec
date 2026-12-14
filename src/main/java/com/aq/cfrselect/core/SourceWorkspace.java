@@ -1,155 +1,106 @@
 package com.aq.cfrselect.core;
 
+import org.benf.cfr.reader.api.ClassFileSource;
+
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.util.concurrent.ConcurrentHashMap;
 
-/** Prepares one isolated class path for a source archive or class directory. */
+/** Prepares one isolated class source for an archive or class directory. */
 final class SourceWorkspace {
-    private final Path workspaceRoot;
     private final List<DecompileUnit> units;
-    private final InputSource representative;
+    private final CompositeClassFileSource source;
     private boolean prepared;
     private final Map<DecompileUnit, IOException> preparationFailures =
-            new IdentityHashMap<DecompileUnit, IOException>();
+            new ConcurrentHashMap<DecompileUnit, IOException>();
 
-    SourceWorkspace(Path workspaceRoot, List<DecompileUnit> units) {
+    SourceWorkspace(List<DecompileUnit> units, Map<Path, List<Path>> nestedArchives) {
+        this(units, nestedArchives, null);
+    }
+
+    SourceWorkspace(List<DecompileUnit> units, Map<Path, List<Path>> nestedArchives,
+                    ClassByteCache sharedCache) {
         if (units.isEmpty()) {
             throw new IllegalArgumentException("Source workspace requires at least one unit");
         }
-        this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
         this.units = units;
-        this.representative = units.get(0).primary.inputSource;
+        InputSource representative = units.get(0).primary.inputSource;
+        List<ClassFileSource> sources = new ArrayList<ClassFileSource>();
+        ClassByteCache cache = sharedCache == null ? SourceClassFileSource.newCache() : sharedCache;
+        SourceClassFileSource primary;
+        if (representative instanceof ZipInputSource) {
+            Path archive = ((ZipInputSource) representative).archive;
+            primary = SourceClassFileSource.forArchive(archive, archivePrefixes(units), cache);
+            sources.add(primary);
+            for (Path nested : auxiliaryArchives(archive, nestedArchives)) {
+                sources.add(SourceClassFileSource.forArchive(nested,
+                        Collections.<String>emptyList(), cache));
+            }
+        } else {
+            primary = SourceClassFileSource.forDirectory(representative.classPathRoot(), cache);
+            sources.add(primary);
+        }
+        sources.add(new RuntimeClassFileSource());
+        this.source = new CompositeClassFileSource(primary, sources);
     }
 
     synchronized void prepare() {
         if (prepared) return;
-        if (representative instanceof ZipInputSource) {
-            prepareArchive((ZipInputSource) representative);
-        }
         prepared = true;
+        source.open();
+        for (DecompileUnit unit : units) {
+            try {
+                String entryName = unit.primary.entryName;
+                if (!source.canResolve(entryName)) {
+                    preparationFailures.put(unit,
+                            new IOException("Missing class entry: " + entryName));
+                }
+            } catch (RuntimeException e) {
+                preparationFailures.put(unit, new IOException(
+                        "Failed to resolve class entry: " + unit.sourceEntry, e));
+            }
+        }
     }
 
     synchronized IOException preparationFailure(DecompileUnit unit) {
         return preparationFailures.get(unit);
     }
 
-    Path inputFor(DecompileUnit unit) {
-        Path direct = unit.primary.inputSource.directClassFile();
-        if (direct != null) {
-            return direct.toAbsolutePath().normalize();
-        }
-        return safeWorkspaceTarget(unit.primary.entryName);
+    String inputFor(DecompileUnit unit) {
+        return unit.primary.entryName;
     }
 
-    Path classPathRoot() {
-        Path directRoot = representative.classPathRoot();
-        return directRoot == null ? workspaceRoot : directRoot;
+    ClassFileSource classFileSource() {
+        return source;
     }
 
-    private void prepareArchive(ZipInputSource firstSource) {
-        try {
-            Files.createDirectories(workspaceRoot);
-        } catch (IOException e) {
-            markAllFailed(e);
-            return;
-        }
-
-        ZipFile zip;
-        try {
-            zip = new ZipFile(firstSource.archive.toFile());
-        } catch (IOException e) {
-            markAllFailed(e);
-            return;
-        }
-        try {
-            for (DecompileUnit unit : units) {
-                try {
-                    prepareArchiveUnit(zip, firstSource, unit);
-                } catch (IOException e) {
-                    preparationFailures.put(unit, e);
-                }
-            }
-        } finally {
-            try {
-                zip.close();
-            } catch (IOException ignored) {
-                // All required bytes have already been materialized.
-            }
-        }
+    void close() {
+        source.close();
     }
 
-    private void prepareArchiveUnit(ZipFile zip, ZipInputSource firstSource,
-                                    DecompileUnit unit) throws IOException {
-        Map<String, String> entries = new LinkedHashMap<String, String>();
-        Set<String> requiredEntries = new HashSet<String>();
-        for (DecompileTask member : unit.members) {
-            if (!(member.inputSource instanceof ZipInputSource)) {
-                throw new IOException("Mixed input source types in " + unit.sourceKey());
-            }
-            ZipInputSource source = (ZipInputSource) member.inputSource;
-            if (!firstSource.archive.equals(source.archive)) {
-                throw new IOException("Mixed archives in " + unit.sourceKey());
-            }
-            entries.putIfAbsent(member.entryName, source.entryName);
-            requiredEntries.add(member.entryName);
-            if (member.outerEntryName != null) {
-                entries.putIfAbsent(member.outerEntryName,
-                        source.entryPrefix + member.outerEntryName);
-            }
-        }
-
-        for (Map.Entry<String, String> item : entries.entrySet()) {
-            ZipEntry entry = zip.getEntry(item.getValue());
-            if (entry == null) {
-                if (requiredEntries.contains(item.getKey())) {
-                    throw new IOException("Missing zip entry: " + item.getValue()
-                            + " in " + firstSource.archive);
-                }
-                continue;
-            }
-            Path target = safeWorkspaceTarget(item.getKey());
-            if (entry.getSize() > ArchiveLimits.MAX_CLASS_BYTES) {
-                throw new IOException("Class entry exceeds " + ArchiveLimits.MAX_CLASS_BYTES
-                        + " bytes: " + item.getValue());
-            }
-            Files.createDirectories(target.getParent());
-            try (InputStream in = zip.getInputStream(entry);
-                 OutputStream out = Files.newOutputStream(target)) {
-                ArchiveLimits.copyLimited(in, out, ArchiveLimits.MAX_CLASS_BYTES,
-                        firstSource.archive + "!" + item.getValue());
-            } catch (IOException e) {
-                try {
-                    Files.deleteIfExists(target);
-                } catch (IOException cleanup) {
-                    e.addSuppressed(cleanup);
-                }
-                throw e;
-            }
-        }
+    private static List<Path> auxiliaryArchives(Path archive,
+                                                Map<Path, List<Path>> nestedArchives) {
+        if (nestedArchives == null) return Collections.emptyList();
+        List<Path> result = nestedArchives.get(archive.toAbsolutePath().normalize());
+        return result == null ? Collections.<Path>emptyList() : result;
     }
 
-    private void markAllFailed(IOException failure) {
+    private static Set<String> archivePrefixes(List<DecompileUnit> units) {
+        Set<String> prefixes = new LinkedHashSet<String>();
         for (DecompileUnit unit : units) {
-            preparationFailures.put(unit, failure);
+            for (DecompileTask member : unit.members) {
+                if (member.inputSource instanceof ZipInputSource) {
+                    String prefix = ((ZipInputSource) member.inputSource).entryPrefix;
+                    if (prefix != null && !prefix.isEmpty()) prefixes.add(prefix);
+                }
+            }
         }
-    }
-
-    private Path safeWorkspaceTarget(String entryName) {
-        Path target = workspaceRoot.resolve(entryName).toAbsolutePath().normalize();
-        if (!target.startsWith(workspaceRoot)) {
-            throw new IllegalArgumentException("Unsafe class entry path: " + entryName);
-        }
-        return target;
+        return prefixes;
     }
 }
