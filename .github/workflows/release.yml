@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -52,6 +53,9 @@ jobs:
           INPUT_RELEASE_NAME: ${{ inputs.release_name }}
           INPUT_BODY: ${{ inputs.body }}
         run: |
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
           if ($env:EVENT_NAME -eq "workflow_dispatch") {
             $tag = $env:INPUT_TAG
             $name = $env:INPUT_RELEASE_NAME
@@ -66,10 +70,35 @@ jobs:
             $name = $tag
           }
 
+          # Checkout may expose a tag only through the remote ref; make sure the
+          # annotated tag object is available for the fallback below.
+          git fetch --tags --force origin 2>$null
+
+          # Prefer the matching UTF-8 section from CHANGELOG.txt. This keeps the
+          # release notes in the repository and avoids PowerShell/tag encoding issues.
           if ([string]::IsNullOrWhiteSpace($body)) {
-            $tagType = (git cat-file -t "refs/tags/$tag").Trim()
+            $version = $tag -replace '^[vV]', ''
+            if (Test-Path -LiteralPath "CHANGELOG.txt") {
+              $changelog = Get-Content -LiteralPath "CHANGELOG.txt" -Raw -Encoding utf8
+              $pattern = "(?ms)^##\s*" + [regex]::Escape($version) + "\s*\r?\n(.*?)(?=^##\s|\z)"
+              $match = [regex]::Match($changelog, $pattern)
+              if ($match.Success) {
+                $body = $match.Groups[1].Value.Trim()
+              }
+            }
+          }
+
+          # Fall back to the annotated tag message.
+          if ([string]::IsNullOrWhiteSpace($body)) {
+            $tagObject = "refs/tags/$tag"
+            $tagType = ""
+            try { $tagType = (git cat-file -t $tagObject 2>$null).Trim() } catch { }
+            if ($tagType -ne "tag") {
+              $tagObject = $tag
+              try { $tagType = (git cat-file -t $tagObject 2>$null).Trim() } catch { }
+            }
             if ($tagType -eq "tag") {
-              $body = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()
+              $body = (git for-each-ref $tagObject --format="%(contents)" | Out-String).Trim()
             }
           }
 
@@ -92,11 +121,17 @@ jobs:
           }
 
           $delimiter = "EOF_$([Guid]::NewGuid().ToString('N'))"
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "name=$name" >> $env:GITHUB_OUTPUT
-          "body<<$delimiter" >> $env:GITHUB_OUTPUT
-          $body >> $env:GITHUB_OUTPUT
-          $delimiter >> $env:GITHUB_OUTPUT
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $writer = New-Object System.IO.StreamWriter($env:GITHUB_OUTPUT, $true, $utf8)
+          try {
+            $writer.WriteLine("tag=$tag")
+            $writer.WriteLine("name=$name")
+            $writer.WriteLine("body<<$delimiter")
+            $writer.WriteLine($body)
+            $writer.WriteLine($delimiter)
+          } finally {
+            $writer.Dispose()
+          }
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -104,5 +139,6 @@ jobs:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: ${{ steps.release_meta.outputs.name }}
           body: ${{ steps.release_meta.outputs.body }}
+          allowUpdates: true
           files: |
             target/cfr-selective-dec.jar
